@@ -29,6 +29,8 @@ export interface TupleItem {
   object: string;
   relation: string;
   subject: string;
+  caveat_name?: string;
+  caveat_json?: string;
   created_rev: number;
   deleted_rev: number;
   expires_at?: string;
@@ -114,4 +116,35 @@ export interface PolicyDiffReport {
     delta: 'granted' | 'revoked' | string;
     reason: string;
   }>;
+}
+
+export interface AdvisorFinding {
+  id: string;
+  severity: 'high' | 'medium' | 'low' | string;
+  category: string;
+  title: string;
+  detail: string;
+  target: string;
+  recommendation: string;
+}
+
+export interface AdvisorReport {
+  tenant_id: string;
+  zookie: string;
+  risk_score: number;
+  tuple_count: number;
+  findings: AdvisorFinding[];
+}
+
+export interface ConsistencyProbeResult {
+  passed: boolean;
+  probe_subject: string;
+  stale_allows: number;
+  grant_zookie: string;
+  revoke_zookie: string;
+  pre_revoke_allow: boolean;
+  cache_warm_hit: boolean;
+  post_revoke_allow: boolean;
+  historical_allow: boolean;
+  post_latency_us: number;
 }

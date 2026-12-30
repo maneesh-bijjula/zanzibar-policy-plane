@@ -23,3 +23,15 @@
 ## ADR-006: Constant-Time Admin Auth & Bounded Request Handling
 - **Decision:** Support optional `ZPP_ADMIN_KEY` (`subtle.ConstantTimeCompare`) on mutations and `/metrics`, strict `ZPP_ALLOWED_ORIGINS` CORS allowlisting, `http.MaxBytesReader(1<<20)` on JSON bodies, `X-Request-Id` tracing, formula-safe CSV export, and `govulncheck` CI gating.
 - **Why:** Authorization planes sit on the critical security path and must resist timing leaks, oversized payloads, and spreadsheet formula injection in compliance exports.
+
+## ADR-007: Fail-Closed ABAC Caveats on Relation Tuples
+- **Decision:** Attach structured JSON caveat predicates (`cidr`, `min_clearance`, `mfa_required`, `start_hour_utc`/`end_hour_utc`, `region`) directly to `tuples` (`caveat_name`, `caveat_json` with idempotent `ALTER TABLE` upgrades), evaluated in `internal/caveat` with Go `net/netip` and zero dynamic `eval`.
+- **Why:** Real enterprise authorization combines relationship graphs with contextual trust signals (corporate VPN CIDR, MFA, clearance). Missing or malformed context always **fails closed** (`DENY` with explicit proof note) so partial upstream signals never leak access.
+
+## ADR-008: Context-Hashed Decision Cache Keys
+- **Decision:** Include a canonical SHA-256 prefix of sorted request `context` key-value pairs inside `cacheKey` alongside `(tenant, rev, schema_version, object, relation, subject)`.
+- **Why:** Without context partitioning, an `ALLOW` cached for an MFA-verified corporate session could be served to an unverified external IP requesting the same resource.
+
+## ADR-009: Deterministic Least-Privilege Graph Advisor & Live Consistency Probe
+- **Decision:** Analyze tenant relation graphs deterministically (`GET /api/advisor`) for cycles, shadowed exclusions, unconditional sensitive `dataset:*` privileges, and expiring TTL grants — paired with `POST /api/v1/verify-consistency` running an isolated end-to-end New-Enemy check on a self-cleaning synthetic user.
+- **Why:** Security audits require reproducible, explainable hygiene scoring and continuous proof of zero stale post-revocation decisions rather than speculative LLM commentary.

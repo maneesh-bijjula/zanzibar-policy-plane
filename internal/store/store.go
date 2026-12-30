@@ -16,6 +16,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
+	"github.com/maneesh-bijjula/zanzibar-policy-plane/internal/caveat"
 	"github.com/maneesh-bijjula/zanzibar-policy-plane/internal/schema"
 )
 
@@ -27,6 +28,8 @@ type Tuple struct {
 	Object     string `json:"object"`
 	Relation   string `json:"relation"`
 	Subject    string `json:"subject"`
+	CaveatName string `json:"caveat_name,omitempty"`
+	CaveatJSON string `json:"caveat_json,omitempty"`
 	CreatedRev int64  `json:"created_rev"`
 	DeletedRev int64  `json:"deleted_rev"`
 	ExpiresAt  string `json:"expires_at,omitempty"`
@@ -167,6 +170,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			object VARCHAR(160) NOT NULL,
 			relation VARCHAR(64) NOT NULL,
 			subject VARCHAR(192) NOT NULL,
+			caveat_name VARCHAR(64) NOT NULL DEFAULT '',
+			caveat_json TEXT NOT NULL DEFAULT '',
 			created_rev BIGINT NOT NULL,
 			deleted_rev BIGINT NOT NULL DEFAULT 0,
 			expires_at VARCHAR(40) NOT NULL DEFAULT '',
@@ -197,6 +202,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
+	}
+	// Idempotent v1 -> v2 column upgrades on existing SQLite / PostgreSQL databases.
+	for _, col := range []string{
+		"ALTER TABLE tuples ADD COLUMN caveat_name VARCHAR(64) NOT NULL DEFAULT ''",
+		"ALTER TABLE tuples ADD COLUMN caveat_json TEXT NOT NULL DEFAULT ''",
+	} {
+		_, _ = s.db.ExecContext(ctx, col)
 	}
 	// Ensure monotonic revision starts at 1.
 	var exists string
@@ -336,17 +348,29 @@ func (s *Store) PublishSchema(ctx context.Context, ps schema.PolicySchema, actor
 	return SchemaRecord{Version: newVer, Name: ps.Name, Active: true, Schema: ps, CreatedBy: actor, CreatedAt: ts}, rev, nil
 }
 
-// WriteTuple adds a live relation edge at the next monotonic revision (idempotent if already active).
+// WriteTuple adds an unconditional live relation edge at the next monotonic revision.
 func (s *Store) WriteTuple(ctx context.Context, tenant, object, relation, subject, expiresAt, actor string) (Tuple, int64, error) {
+	return s.WriteTupleWithCaveat(ctx, tenant, object, relation, subject, expiresAt, "", "", actor)
+}
+
+// WriteTupleWithCaveat adds a relation edge optionally guarded by a fail-closed ABAC caveat.
+func (s *Store) WriteTupleWithCaveat(ctx context.Context, tenant, object, relation, subject, expiresAt, caveatName, caveatJSON, actor string) (Tuple, int64, error) {
 	tenant = strings.TrimSpace(tenant)
 	object = strings.TrimSpace(object)
 	relation = strings.TrimSpace(relation)
 	subject = strings.TrimSpace(subject)
+	caveatName = strings.TrimSpace(caveatName)
+	caveatJSON = strings.TrimSpace(caveatJSON)
 	if tenant == "" || object == "" || relation == "" || subject == "" {
 		return Tuple{}, 0, errors.New("tenant_id, object, relation, and subject are required")
 	}
 	if !strings.Contains(object, ":") || !strings.Contains(subject, ":") {
 		return Tuple{}, 0, errors.New("object and subject must follow namespace:id format")
+	}
+	if caveatJSON != "" {
+		if _, err := caveat.Parse(caveatJSON); err != nil {
+			return Tuple{}, 0, err
+		}
 	}
 
 	s.mu.Lock()
@@ -360,10 +384,10 @@ func (s *Store) WriteTuple(ctx context.Context, tenant, object, relation, subjec
 
 	// Idempotent check for active identical tuple.
 	var existing Tuple
-	checkQ := fmt.Sprintf("SELECT id, created_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND object=%s AND relation=%s AND subject=%s AND deleted_rev=0 LIMIT 1",
+	checkQ := fmt.Sprintf("SELECT id, caveat_name, caveat_json, created_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND object=%s AND relation=%s AND subject=%s AND deleted_rev=0 LIMIT 1",
 		s.q(1), s.q(2), s.q(3), s.q(4))
 	err = tx.QueryRowContext(ctx, checkQ, tenant, object, relation, subject).Scan(
-		&existing.ID, &existing.CreatedRev, &existing.ExpiresAt, &existing.CreatedBy, &existing.CreatedAt)
+		&existing.ID, &existing.CaveatName, &existing.CaveatJSON, &existing.CreatedRev, &existing.ExpiresAt, &existing.CreatedBy, &existing.CreatedAt)
 	if err == nil {
 		rev, _ := s.readRevTx(ctx, tx)
 		existing.TenantID, existing.Object, existing.Relation, existing.Subject = tenant, object, relation, subject
@@ -378,15 +402,18 @@ func (s *Store) WriteTuple(ctx context.Context, tenant, object, relation, subjec
 	tenQ := fmt.Sprintf("INSERT INTO tenants (id, name, created_at) VALUES (%s,%s,%s) ON CONFLICT(id) DO NOTHING", s.q(1), s.q(2), s.q(3))
 	_, _ = tx.ExecContext(ctx, tenQ, tenant, tenant, ts)
 
-	insQ := fmt.Sprintf("INSERT INTO tuples (tenant_id, object, relation, subject, created_rev, deleted_rev, expires_at, created_by, created_at) VALUES (%s,%s,%s,%s,%s,0,%s,%s,%s)",
-		s.q(1), s.q(2), s.q(3), s.q(4), s.q(5), s.q(6), s.q(7), s.q(8))
-	if _, err := tx.ExecContext(ctx, insQ, tenant, object, relation, subject, rev, expiresAt, actor, ts); err != nil {
+	insQ := fmt.Sprintf("INSERT INTO tuples (tenant_id, object, relation, subject, caveat_name, caveat_json, created_rev, deleted_rev, expires_at, created_by, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s)",
+		s.q(1), s.q(2), s.q(3), s.q(4), s.q(5), s.q(6), s.q(7), s.q(8), s.q(9), s.q(10))
+	if _, err := tx.ExecContext(ctx, insQ, tenant, object, relation, subject, caveatName, caveatJSON, rev, expiresAt, actor, ts); err != nil {
 		return Tuple{}, 0, err
+	}
+	summary := fmt.Sprintf("GRANT %s#%s@%s", object, relation, subject)
+	if caveatName != "" {
+		summary += fmt.Sprintf(" [caveat:%s]", caveatName)
 	}
 	audQ := fmt.Sprintf("INSERT INTO audit_logs (tenant_id, event_type, actor, revision, summary, created_at) VALUES (%s,%s,%s,%s,%s,%s)",
 		s.q(1), s.q(2), s.q(3), s.q(4), s.q(5), s.q(6))
-	if _, err := tx.ExecContext(ctx, audQ, tenant, "tuple_written", actor, rev,
-		fmt.Sprintf("GRANT %s#%s@%s", object, relation, subject), ts); err != nil {
+	if _, err := tx.ExecContext(ctx, audQ, tenant, "tuple_written", actor, rev, summary, ts); err != nil {
 		return Tuple{}, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -394,6 +421,7 @@ func (s *Store) WriteTuple(ctx context.Context, tenant, object, relation, subjec
 	}
 	return Tuple{
 		TenantID: tenant, Object: object, Relation: relation, Subject: subject,
+		CaveatName: caveatName, CaveatJSON: caveatJSON,
 		CreatedRev: rev, ExpiresAt: expiresAt, CreatedBy: actor, CreatedAt: ts,
 	}, rev, nil
 }
@@ -450,12 +478,12 @@ func (s *Store) ListTuplesAt(ctx context.Context, tenant string, atRev int64) ([
 	var args []any
 	if atRev > 0 {
 		query = fmt.Sprintf(
-			"SELECT id, tenant_id, object, relation, subject, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND created_rev <= %s AND (deleted_rev = 0 OR deleted_rev > %s) ORDER BY object, relation, subject",
+			"SELECT id, tenant_id, object, relation, subject, caveat_name, caveat_json, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND created_rev <= %s AND (deleted_rev = 0 OR deleted_rev > %s) ORDER BY object, relation, subject",
 			s.q(1), s.q(2), s.q(3))
 		args = []any{tenant, atRev, atRev}
 	} else {
 		query = fmt.Sprintf(
-			"SELECT id, tenant_id, object, relation, subject, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND deleted_rev = 0 ORDER BY object, relation, subject",
+			"SELECT id, tenant_id, object, relation, subject, caveat_name, caveat_json, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE tenant_id=%s AND deleted_rev = 0 ORDER BY object, relation, subject",
 			s.q(1))
 		args = []any{tenant}
 	}
@@ -468,7 +496,7 @@ func (s *Store) ListTuplesAt(ctx context.Context, tenant string, atRev int64) ([
 	var out []Tuple
 	for rows.Next() {
 		var t Tuple
-		if err := rows.Scan(&t.ID, &t.TenantID, &t.Object, &t.Relation, &t.Subject, &t.CreatedRev, &t.DeletedRev, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.TenantID, &t.Object, &t.Relation, &t.Subject, &t.CaveatName, &t.CaveatJSON, &t.CreatedRev, &t.DeletedRev, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		if t.ExpiresAt != "" {
@@ -487,7 +515,7 @@ func (s *Store) ListAllActiveTuples(ctx context.Context, tenantFilter string) ([
 		return s.ListTuplesAt(ctx, tenantFilter, 0)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, tenant_id, object, relation, subject, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE deleted_rev = 0 ORDER BY tenant_id, object, relation, subject")
+		"SELECT id, tenant_id, object, relation, subject, caveat_name, caveat_json, created_rev, deleted_rev, expires_at, created_by, created_at FROM tuples WHERE deleted_rev = 0 ORDER BY tenant_id, object, relation, subject")
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +523,7 @@ func (s *Store) ListAllActiveTuples(ctx context.Context, tenantFilter string) ([
 	var out []Tuple
 	for rows.Next() {
 		var t Tuple
-		if err := rows.Scan(&t.ID, &t.TenantID, &t.Object, &t.Relation, &t.Subject, &t.CreatedRev, &t.DeletedRev, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.TenantID, &t.Object, &t.Relation, &t.Subject, &t.CaveatName, &t.CaveatJSON, &t.CreatedRev, &t.DeletedRev, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -612,6 +640,20 @@ func (s *Store) SeedIfEmpty(ctx context.Context) error {
 		if _, _, err := s.WriteTuple(ctx, st.tenant, st.obj, st.rel, st.sub, st.exp, "seed"); err != nil {
 			return err
 		}
+	}
+	// Seed one caveated ABAC tuple: dave can view doc:board-deck ONLY from corp CIDR with MFA + clearance >= 4.
+	if _, _, err := s.WriteTupleWithCaveat(
+		ctx,
+		"acme",
+		"doc:board-deck",
+		"viewer",
+		"user:dave",
+		"",
+		"board_window_mfa",
+		`{"name":"board_window_mfa","cidr":"10.0.0.0/8","min_clearance":4,"mfa_required":true}`,
+		"seed",
+	); err != nil {
+		return err
 	}
 	return nil
 }

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Download,
   GitBranch,
   History,
   KeyRound,
   Lock,
+  Network,
   Plus,
   RefreshCw,
   Search,
@@ -15,9 +17,12 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
+import { RelationGraph } from './components/RelationGraph';
 import type {
+  AdvisorReport,
   AuditEntry,
   CheckResponse,
+  ConsistencyProbeResult,
   ExpandNode,
   OverviewData,
   PolicyDiffReport,
@@ -26,7 +31,7 @@ import type {
   TupleItem,
 } from './types';
 
-type Tab = 'debugger' | 'tuples' | 'diff' | 'explorer' | 'audit';
+type Tab = 'debugger' | 'graph' | 'tuples' | 'diff' | 'advisor' | 'explorer' | 'audit';
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -42,6 +47,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 const PRESET_CHECKS = [
   { label: 'Carol Denied (Exclusion)', tenant_id: 'acme', object: 'doc:board-deck', relation: 'viewer', subject: 'user:carol' },
+  { label: 'Dave Caveat (MFA+CIDR)', tenant_id: 'acme', object: 'doc:board-deck', relation: 'viewer', subject: 'user:dave' },
   { label: 'Bob Inherits (Arrow)', tenant_id: 'acme', object: 'doc:patient-cohort-a', relation: 'viewer', subject: 'user:bob' },
   { label: 'Cycle Safety (Loop A↔B)', tenant_id: 'acme', object: 'group:loop-a', relation: 'member', subject: 'user:nobody' },
   { label: 'Cross-Tenant (Eve → Acme)', tenant_id: 'acme', object: 'doc:board-deck', relation: 'viewer', subject: 'user:eve' },
@@ -62,7 +68,12 @@ export default function App() {
   const [relation, setRelation] = useState('viewer');
   const [subject, setSubject] = useState('user:carol');
   const [atZookie, setAtZookie] = useState('');
+  const [mfaVerified, setMfaVerified] = useState(true);
+  const [clientIP, setClientIP] = useState('10.24.1.9');
+  const [clearance, setClearance] = useState(4);
   const [checkRes, setCheckRes] = useState<CheckResponse | null>(null);
+  const [advisor, setAdvisor] = useState<AdvisorReport | null>(null);
+  const [probe, setProbe] = useState<ConsistencyProbeResult | null>(null);
 
   // Tuples state
   const [tupleFilter, setTupleFilter] = useState('');
@@ -90,14 +101,16 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [ov, tp, au] = await Promise.all([
+      const [ov, tp, au, adv] = await Promise.all([
         api<OverviewData>('/api/overview'),
         api<{ items: TupleItem[] }>(`/api/tuples${tupleFilter ? `?tenant_id=${encodeURIComponent(tupleFilter)}` : ''}`),
         api<{ items: AuditEntry[] }>('/api/audit'),
+        api<AdvisorReport>(`/api/advisor?tenant_id=${encodeURIComponent(tenant)}`),
       ]);
       setOverview(ov);
       setTuples(tp.items ?? []);
       setAudit(au.items ?? []);
+      setAdvisor(adv);
       if (!candidateJSON && ov.active_schema?.schema) {
         setCandidateJSON(JSON.stringify(ov.active_schema.schema, null, 2));
       }
@@ -106,7 +119,7 @@ export default function App() {
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to load policy plane');
     }
-  }, [tupleFilter, candidateJSON, flash]);
+  }, [tupleFilter, tenant, candidateJSON, flash]);
 
   useEffect(() => {
     void refresh();
@@ -123,6 +136,11 @@ export default function App() {
             object: override?.object ?? object,
             relation: override?.relation ?? relation,
             subject: override?.subject ?? subject,
+            context: {
+              mfa_verified: mfaVerified,
+              client_ip: clientIP.trim(),
+              clearance,
+            },
             at_zookie: atZookie.trim() || undefined,
             explain: true,
           }),
@@ -135,7 +153,7 @@ export default function App() {
         setBusy(false);
       }
     },
-    [tenant, object, relation, subject, atZookie, flash, refresh],
+    [tenant, object, relation, subject, mfaVerified, clientIP, clearance, atZookie, flash, refresh],
   );
 
   // Run initial Carol exclusion proof automatically so first view pops immediately.
@@ -278,8 +296,10 @@ export default function App() {
         {(
           [
             ['debugger', 'Access Debugger', ShieldCheck],
+            ['graph', 'Relation Graph', Network],
             ['tuples', `Tuples & Zookies (${tuples.length})`, Lock],
             ['diff', 'Shadow Policy Diff', GitBranch],
+            ['advisor', `Security Advisor (${advisor?.findings.length ?? 0})`, AlertTriangle],
             ['explorer', 'List & Expand', Search],
             ['audit', `Audit & Metrics (${audit.length})`, History],
           ] as const
@@ -332,6 +352,20 @@ export default function App() {
               <Field label="Subject" value={subject} onChange={setSubject} />
               <Field label="Object" value={object} onChange={setObject} />
               <Field label="Relation" value={relation} onChange={setRelation} />
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+              <div className="text-[11px] font-medium text-amber-200">Request Context (ABAC Caveat Predicates)</div>
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <Field label="client_ip (CIDR check)" value={clientIP} onChange={setClientIP} />
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-slate-400">clearance ({clearance}/5)</span>
+                  <input type="range" min={1} max={5} value={clearance} onChange={(e) => setClearance(Number(e.target.value))} className="w-full accent-amber-400" />
+                </label>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <input type="checkbox" checked={mfaVerified} onChange={(e) => setMfaVerified(e.target.checked)} className="accent-emerald-500" />
+                <span><span className="font-mono">mfa_verified</span> (fail-closed if unchecked)</span>
+              </label>
             </div>
             <Field label="Historical At-Zookie (optional, e.g. zk-12)" value={atZookie} onChange={setAtZookie} />
             <button
@@ -467,6 +501,11 @@ export default function App() {
                           ? 'bg-rose-500/15 text-rose-300'
                           : 'bg-cyan-500/10 text-cyan-300'
                       }`}>{t.relation}</span>
+                      {t.caveat_name && (
+                        <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-300">
+                          {t.caveat_name}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2 text-emerald-200">{t.subject}</td>
                     <td className="px-4 py-2 text-slate-400">zk-{t.created_rev}</td>
@@ -655,6 +694,133 @@ export default function App() {
                 <ExpandTreeView node={expandTree} depth={0} />
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 1b. Interactive Relation Graph */}
+      {tab === 'graph' && (
+        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Tenant Ontology Relation Graph ({tenant})</h2>
+              <p className="text-xs text-slate-400">Live SVG graph of direct grants, parent/org arrows, fail-closed ABAC caveats, and explicit exclusions.</p>
+            </div>
+            <div className="flex gap-1.5">
+              {['acme', 'globex'].map((tid) => (
+                <button
+                  key={tid}
+                  type="button"
+                  onClick={() => setTenant(tid)}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs ${tenant === tid ? 'bg-cyan-500/20 text-cyan-200' : 'bg-slate-950 text-slate-400 hover:text-slate-200'}`}
+                >
+                  {tid}
+                </button>
+              ))}
+            </div>
+          </div>
+          <RelationGraph tuples={tuples} tenant={tenant} />
+        </div>
+      )}
+
+      {/* 3b. Least-Privilege Advisor & Live New-Enemy Consistency Lab */}
+      {tab === 'advisor' && (
+        <div className="space-y-5">
+          <div className="grid gap-4 md:grid-cols-12">
+            <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 md:col-span-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Live New-Enemy Consistency Probe</h2>
+                  <p className="text-[11px] text-slate-400">Grants → warms cache ALLOW → revokes → verifies immediate DENY + historical ALLOW.</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await api<ConsistencyProbeResult>('/api/v1/verify-consistency', { method: 'POST', body: '{}' });
+                      setProbe(res);
+                      flash('ok', `Consistency probe ${res.passed ? 'PASSED' : 'FAILED'} (stale_allows=${res.stale_allows}).`);
+                      await refresh();
+                    } catch (err) {
+                      flash('err', err instanceof Error ? err.message : 'Probe failed');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="cursor-pointer whitespace-nowrap rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                >
+                  Run Probe
+                </button>
+              </div>
+              {probe ? (
+                <div className="rounded-xl border border-emerald-500/30 bg-[#060a12] p-3 font-mono text-[11px] space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Result</span>
+                    <span className={probe.passed ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                      {probe.passed ? 'PASS (0 stale allows)' : 'FAIL'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between"><span className="text-slate-400">Grant ({probe.grant_zookie})</span><span className="text-emerald-300">ALLOW (cached={String(probe.cache_warm_hit)})</span></div>
+                  <div className="flex justify-between"><span className="text-slate-400">Revoke ({probe.revoke_zookie})</span><span className="text-rose-300">{probe.post_revoke_allow ? 'ALLOW (STALE!)' : `DENY (${probe.post_latency_us} µs)`}</span></div>
+                  <div className="flex justify-between"><span className="text-slate-400">At-Zookie ({probe.grant_zookie})</span><span className="text-cyan-300">{probe.historical_allow ? 'ALLOW (MVCC intact)' : 'DENY'}</span></div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/60 p-4 text-center text-xs text-slate-400">
+                  Click <strong className="text-cyan-300">Run Probe</strong> to verify zero stale decisions live.
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 md:col-span-7 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Least-Privilege &amp; Graph Hygiene Score ({tenant})</h2>
+                <p className="text-xs text-slate-400">Deterministic graph analyzer detecting cycles, shadowed exclusions, uncaveated datasets, and expiring TTL grants.</p>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="text-right">
+                  <div className={`font-mono text-3xl font-bold ${(advisor?.risk_score ?? 0) >= 60 ? 'text-rose-300' : (advisor?.risk_score ?? 0) >= 30 ? 'text-amber-300' : 'text-emerald-300'}`}>
+                    {advisor?.risk_score ?? 0}<span className="text-sm text-slate-500">/100</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400">{advisor?.findings.length ?? 0} findings · {advisor?.tuple_count ?? 0} edges</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-[11px] text-slate-400">
+                <tr>
+                  <th className="px-4 py-2.5">Severity</th>
+                  <th className="px-4 py-2.5">Finding</th>
+                  <th className="px-4 py-2.5">Target Edge</th>
+                  <th className="px-4 py-2.5">Remediation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {(advisor?.findings ?? []).map((f) => (
+                  <tr key={f.id}>
+                    <td className="px-4 py-2.5">
+                      <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] uppercase ${
+                        f.severity === 'high'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : f.severity === 'medium'
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'bg-sky-500/15 text-sky-300'
+                      }`}>{f.severity}</span>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="font-medium text-white">{f.title}</div>
+                      <div className="text-[11px] text-slate-400">{f.detail}</div>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[10.5px] text-cyan-300">{f.target}</td>
+                    <td className="max-w-xs px-4 py-2.5 text-[11px] text-slate-300">{f.recommendation}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

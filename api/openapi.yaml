@@ -1,11 +1,13 @@
 openapi: 3.1.0
 info:
   title: Zanzibar Policy Plane API
-  version: 1.0.0
+  version: 2.0.0
   description: >
     Multi-tenant Zanzibar-style ReBAC authorization and ontology access-control engine
-    supporting cycle-safe graph evaluation, MVCC Zookie consistency tokens, explain-deny
-    proof trees, reverse ListObjects, Expand, and shadow policy blast-radius diffing.
+    supporting fail-closed ABAC caveats (CIDR/MFA/clearance/hour window), cycle-safe
+    graph evaluation, MVCC Zookie consistency tokens, explain-deny proof trees,
+    least-privilege graph hygiene advisor, live New-Enemy consistency probes, reverse
+    ListObjects, Expand, and shadow policy blast-radius diffing.
 servers:
   - url: https://zanzibar-policy-plane.onrender.com
     description: Live Render deployment
@@ -61,6 +63,19 @@ paths:
     post:
       summary: Reverse-lookup objects accessible to a subject for a relation/namespace
       responses: { "200": { description: Accessible object IDs } }
+  /api/v1/verify-consistency:
+    post:
+      summary: Execute live grant -> cache warm -> revoke -> DENY + historical at_zookie ALLOW probe
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: Consistency probe telemetry (stale_allows=0) } }
+  /api/advisor:
+    get:
+      summary: Deterministic least-privilege graph hygiene report and risk score
+      parameters:
+        - in: query
+          name: tenant_id
+          schema: { type: string, default: acme }
+      responses: { "200": { description: AdvisorReport JSON } }
   /api/policies/diff:
     post:
       summary: Shadow policy rollout blast-radius diff comparing active vs candidate schema
