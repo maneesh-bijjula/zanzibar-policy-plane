@@ -1,0 +1,81 @@
+openapi: 3.1.0
+info:
+  title: Zanzibar Policy Plane API
+  version: 1.0.0
+  description: >
+    Multi-tenant Zanzibar-style ReBAC authorization and ontology access-control engine
+    supporting cycle-safe graph evaluation, MVCC Zookie consistency tokens, explain-deny
+    proof trees, reverse ListObjects, Expand, and shadow policy blast-radius diffing.
+servers:
+  - url: https://zanzibar-policy-plane.onrender.com
+    description: Live Render deployment
+  - url: http://localhost:8090
+    description: Local Docker Compose
+paths:
+  /healthz:
+    get:
+      summary: Health, version, DB dialect, monotonic Zookie revision, and tuple count
+      responses: { "200": { description: Healthy } }
+  /metrics:
+    get:
+      summary: Prometheus exposition metrics (checks, cache, cycles, HTTP histograms)
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: text/plain Prometheus exposition } }
+  /api/overview:
+    get:
+      summary: Tenant summary, active schema, revision/zookie, cache stats, and recent audit entries
+      responses: { "200": { description: Overview JSON } }
+  /api/tuples:
+    get:
+      summary: List active relation tuples (optional tenant_id filter)
+      responses: { "200": { description: Tuple list } }
+    post:
+      summary: Grant a relation tuple and advance the Zookie revision
+      security: [{ AdminKey: [] }]
+      responses: { "201": { description: Created tuple and new zookie } }
+    delete:
+      summary: Soft-delete (MVCC revoke) an active relation tuple and advance Zookie
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: Revoked and new zookie } }
+  /api/schemas:
+    get:
+      summary: List immutable versioned policy schemas
+      responses: { "200": { description: Schema history } }
+    post:
+      summary: Validate and activate a new immutable policy schema version
+      security: [{ AdminKey: [] }]
+      responses: { "201": { description: Activated schema version } }
+  /api/v1/check:
+    post:
+      summary: Evaluate a ReBAC permission check with optional Zookie consistency & proof trace
+      responses: { "200": { description: Allow/Deny decision + optional ProofNode tree } }
+  /api/v1/batch-check:
+    post:
+      summary: Evaluate up to 100 ReBAC checks in one request
+      responses: { "200": { description: Batch results } }
+  /api/v1/expand:
+    post:
+      summary: Expand effective userset tree for an object#relation
+      responses: { "200": { description: ExpandNode tree } }
+  /api/v1/list-objects:
+    post:
+      summary: Reverse-lookup objects accessible to a subject for a relation/namespace
+      responses: { "200": { description: Accessible object IDs } }
+  /api/policies/diff:
+    post:
+      summary: Shadow policy rollout blast-radius diff comparing active vs candidate schema
+      responses: { "200": { description: Granted/revoked/unchanged diff report } }
+  /api/audit:
+    get:
+      summary: Immutable audit log (newest 150 events)
+      responses: { "200": { description: Audit log JSON } }
+  /api/export/audit.csv:
+    get:
+      summary: Formula-injection-safe CSV export of audit ledger
+      responses: { "200": { description: text/csv } }
+components:
+  securitySchemes:
+    AdminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key

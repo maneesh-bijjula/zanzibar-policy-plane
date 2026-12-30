@@ -1,0 +1,9 @@
+.git
+.github
+web/node_modules
+web/dist
+data
+docs
+*.db*
+README.md
+LICENSE

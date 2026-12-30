@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: zpp
+      POSTGRES_PASSWORD: zpp
+      POSTGRES_DB: zpp
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zpp -d zpp"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  policy-plane:
+    build: .
+    ports:
+      - "8090:8090"
+    environment:
+      ZPP_PORT: "8090"
+      DATABASE_URL: "postgres://zpp:zpp@postgres:5432/zpp?sslmode=disable"
+      SEED_ON_STARTUP: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

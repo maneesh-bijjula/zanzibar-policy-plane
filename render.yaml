@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: zanzibar-policy-plane
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite:///data/zpp.db
+      - key: SEED_ON_STARTUP
+        value: "true"
+      - key: ZPP_CACHE_SIZE
+        value: "4096"

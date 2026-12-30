@@ -1,0 +1,49 @@
+{
+  "title": "Zanzibar Policy Plane",
+  "uid": "zanzibar-policy-plane",
+  "schemaVersion": 39,
+  "tags": ["rebac", "zanzibar", "authorization", "go"],
+  "panels": [
+    {
+      "id": 1,
+      "title": "ReBAC Check Rate (Allow vs Deny)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum by (result) (rate(zpp_checks_total[1m]))", "legendFormat": "{{result}}" }]
+    },
+    {
+      "id": 2,
+      "title": "HTTP Check Latency p95 / p99 (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(zpp_http_duration_seconds_bucket[5m])))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(zpp_http_duration_seconds_bucket[5m])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Decision Cache Hit Ratio",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "targets": [{ "expr": "zpp_cache_hits_total / clamp_min(zpp_cache_hits_total + zpp_cache_misses_total, 1)", "legendFormat": "hit ratio" }]
+    },
+    {
+      "id": 4,
+      "title": "Active Tuples & Zookie Revision",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        { "expr": "zpp_tuples_active", "legendFormat": "tuples" },
+        { "expr": "zpp_revision", "legendFormat": "revision" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Cycles Safely Halted",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "targets": [{ "expr": "zpp_cycles_caught_total", "legendFormat": "cycles caught" }]
+    }
+  ]
+}

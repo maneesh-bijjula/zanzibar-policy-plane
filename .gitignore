@@ -1,0 +1,15 @@
+# Build & local data
+bin/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Node
+web/node_modules/
+web/dist/
+
+# OS / Editor
+.DS_Store
+.vscode/
