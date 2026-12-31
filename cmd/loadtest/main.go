@@ -107,6 +107,7 @@ func main() {
 	checkCached := []byte(`{"tenant_id":"acme","object":"doc:board-deck","relation":"viewer","subject":"user:bob"}`)
 	checkExplain := []byte(`{"tenant_id":"acme","object":"doc:board-deck","relation":"viewer","subject":"user:carol","explain":true}`)
 	listObjs := []byte(`{"tenant_id":"acme","subject":"user:bob","relation":"viewer","namespace":"doc"}`)
+	listSubs := []byte(`{"tenant_id":"acme","object":"doc:board-deck","relation":"viewer","subject_type":"user","limit":20}`)
 	diffBody, _ := json.Marshal(map[string]any{"tenant_id": "acme", "candidate_schema": func() any { s, _ := st.ActiveSchema(ctx); return s.Schema }()})
 
 	// Warm decision cache once.
@@ -121,6 +122,9 @@ func main() {
 	bench("Check (decision cache hit)", ts.URL+"/api/v1/check", http.MethodPost, checkCached, 400, 16, client)
 	bench("Check (explain=true exclusion proof)", ts.URL+"/api/v1/check", http.MethodPost, checkExplain, 400, 16, client)
 	bench("ListObjects (reverse lookup)", ts.URL+"/api/v1/list-objects", http.MethodPost, listObjs, 400, 16, client)
+	bench("ListSubjects (who-has-access)", ts.URL+"/api/v1/list-subjects", http.MethodPost, listSubs, 400, 16, client)
+	bench("GET /api/v1/evals (12 assertions)", ts.URL+"/api/v1/evals", http.MethodGet, nil, 160, 8, client)
+	bench("GET /api/outbox (SIEM ledger)", ts.URL+"/api/outbox", http.MethodGet, nil, 400, 16, client)
 	bench("Shadow policy blast-radius diff", ts.URL+"/api/policies/diff", http.MethodPost, diffBody, 120, 8, client)
 	bench("GET /healthz", ts.URL+"/healthz", http.MethodGet, nil, 400, 16, client)
 

@@ -1,13 +1,16 @@
 openapi: 3.1.0
 info:
   title: Zanzibar Policy Plane API
-  version: 2.0.0
+  version: 3.0.0
   description: >
     Multi-tenant Zanzibar-style ReBAC authorization and ontology access-control engine
-    supporting fail-closed ABAC caveats (CIDR/MFA/clearance/hour window), cycle-safe
-    graph evaluation, MVCC Zookie consistency tokens, explain-deny proof trees,
-    least-privilege graph hygiene advisor, live New-Enemy consistency probes, reverse
-    ListObjects, Expand, and shadow policy blast-radius diffing.
+    supporting atomic multi-tuple WriteTx preconditions (optimistic Zookie CAS),
+    fail-closed ABAC caveats (CIDR/MFA/clearance/hour window), cycle-safe graph
+    evaluation, MVCC Zookie consistency tokens, explain-deny proof trees,
+    12-case Policy Regression Suite, HMAC-signed transactional SIEM outbox with
+    backoff/dead-letter retries, immutable schema rollback, least-privilege graph
+    hygiene advisor, live New-Enemy consistency probes, paginated ListObjects /
+    ListSubjects, Expand, and shadow policy blast-radius diffing.
 servers:
   - url: https://zanzibar-policy-plane.onrender.com
     description: Live Render deployment
@@ -47,6 +50,25 @@ paths:
       summary: Validate and activate a new immutable policy schema version
       security: [{ AdminKey: [] }]
       responses: { "201": { description: Activated schema version } }
+  /api/schemas/{version}/rollback:
+    post:
+      summary: Atomically roll back the active policy schema to an immutable historical version
+      security: [{ AdminKey: [] }]
+      parameters:
+        - in: path
+          name: version
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Rolled back schema version and new Zookie }
+        "404": { description: Schema version not found }
+  /api/v1/write-tx:
+    post:
+      summary: Atomic multi-tuple write transaction with expected_zookie and must_exist/must_not_exist preconditions
+      security: [{ AdminKey: [] }]
+      responses:
+        "201": { description: Transaction committed at single monotonic Zookie revision }
+        "409": { description: Optimistic concurrency or precondition conflict (zero partial writes) }
   /api/v1/check:
     post:
       summary: Evaluate a ReBAC permission check with optional Zookie consistency & proof trace
@@ -61,8 +83,49 @@ paths:
       responses: { "200": { description: ExpandNode tree } }
   /api/v1/list-objects:
     post:
-      summary: Reverse-lookup objects accessible to a subject for a relation/namespace
-      responses: { "200": { description: Accessible object IDs } }
+      summary: Reverse-lookup objects accessible to a subject for a relation/namespace (paginated via limit/cursor)
+      responses: { "200": { description: Paginated accessible object IDs and next_cursor } }
+  /api/v1/list-subjects:
+    post:
+      summary: Reverse-lookup subjects holding a relation on an object, flagging conditional caveated grants
+      responses: { "200": { description: Paginated SubjectMatch list with conditional flag and next_cursor } }
+  /api/v1/evals:
+    get:
+      summary: Run 12-case adversarial and enterprise Policy Regression Suite against live schema
+      responses: { "200": { description: PolicyEvalReport JSON (12 assertions) } }
+  /api/outbox:
+    get:
+      summary: List HMAC/SHA-256 signed transactional SIEM outbox events and status counts
+      responses: { "200": { description: OutboxEvent list and pending/delivered/dead_letter counts } }
+  /api/outbox/deliver-pending:
+    post:
+      summary: Dispatch up to 20 pending outbox events to the configured webhook (or local simulated SIEM ack)
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: Dispatch summary and updated status counts } }
+  /api/outbox/{id}/deliver:
+    post:
+      summary: Idempotently deliver one outbox event with X-Idempotency-Key and X-Signature-SHA256
+      security: [{ AdminKey: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Delivered or already_delivered=true }
+        "502": { description: Webhook failure; backoff scheduled or dead_letter after 3 attempts }
+  /api/outbox/{id}/retry:
+    post:
+      summary: Retry a pending or dead-lettered outbox event (resets attempts on dead_letter)
+      security: [{ AdminKey: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Delivered after retry }
+        "502": { description: Retry failed }
   /api/v1/verify-consistency:
     post:
       summary: Execute live grant -> cache warm -> revoke -> DENY + historical at_zookie ALLOW probe

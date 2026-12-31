@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/csv"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +24,7 @@ import (
 )
 
 // Version is reported on /healthz and OpenAPI metadata.
-const Version = "2.0.0"
+const Version = "3.0.0"
 
 var httpBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5}
 
@@ -48,9 +50,13 @@ type Server struct {
 	engine         *engine.Engine
 	webFS          fs.FS
 	adminKey       string
+	webhookURL     string
+	webhookSecret  string
+	httpClient     *http.Client
 	allowedOrigins map[string]struct{}
 	accessLog      bool
 	reqSeq         atomic.Uint64
+	txConflicts    atomic.Int64
 	mu             sync.Mutex
 	httpTotal      map[metricKey]int64
 	httpBuckets    []int64
@@ -64,6 +70,7 @@ func New(st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
 		store:          st,
 		engine:         eng,
 		webFS:          webFS,
+		httpClient:     &http.Client{Timeout: 5 * time.Second},
 		allowedOrigins: make(map[string]struct{}),
 		httpTotal:      make(map[metricKey]int64),
 		httpBuckets:    make([]int64, len(httpBuckets)),
@@ -71,6 +78,12 @@ func New(st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) SetWebhook(url, secret string) {
+	s.webhookURL = strings.TrimSpace(url)
+	s.webhookSecret = strings.TrimSpace(secret)
+	s.store.SetWebhookSecret(s.webhookSecret)
 }
 
 func (s *Server) SetAuth(adminKey string, allowedOrigins []string) {
@@ -149,10 +162,18 @@ func (s *Server) observe(method, path string, status int, durS float64) {
 }
 
 func normPath(p string) string {
-	if strings.HasPrefix(p, "/assets/") {
+	switch {
+	case strings.HasPrefix(p, "/assets/"):
 		return "/assets/*"
+	case strings.HasPrefix(p, "/api/schemas/") && strings.HasSuffix(p, "/rollback"):
+		return "/api/schemas/:version/rollback"
+	case strings.HasPrefix(p, "/api/outbox/") && strings.HasSuffix(p, "/deliver"):
+		return "/api/outbox/:id/deliver"
+	case strings.HasPrefix(p, "/api/outbox/") && strings.HasSuffix(p, "/retry"):
+		return "/api/outbox/:id/retry"
+	default:
+		return p
 	}
-	return p
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -196,11 +217,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/tuples", s.requireAdmin(s.handleDeleteTuple))
 	s.mux.HandleFunc("GET /api/schemas", s.handleListSchemas)
 	s.mux.HandleFunc("POST /api/schemas", s.requireAdmin(s.handlePublishSchema))
+	s.mux.HandleFunc("POST /api/schemas/{version}/rollback", s.requireAdmin(s.handleRollbackSchema))
+	s.mux.HandleFunc("POST /api/v1/write-tx", s.requireAdmin(s.handleWriteTx))
 	s.mux.HandleFunc("POST /api/v1/check", s.handleCheck)
 	s.mux.HandleFunc("POST /api/v1/batch-check", s.handleBatchCheck)
 	s.mux.HandleFunc("POST /api/v1/expand", s.handleExpand)
 	s.mux.HandleFunc("POST /api/v1/list-objects", s.handleListObjects)
+	s.mux.HandleFunc("POST /api/v1/list-subjects", s.handleListSubjects)
 	s.mux.HandleFunc("POST /api/v1/verify-consistency", s.requireAdmin(s.handleVerifyConsistency))
+	s.mux.HandleFunc("GET /api/v1/evals", s.handleEvals)
+	s.mux.HandleFunc("GET /api/outbox", s.handleListOutbox)
+	s.mux.HandleFunc("POST /api/outbox/deliver-pending", s.requireAdmin(s.handleDeliverPendingOutbox))
+	s.mux.HandleFunc("POST /api/outbox/{id}/deliver", s.requireAdmin(s.handleDeliverOutbox))
+	s.mux.HandleFunc("POST /api/outbox/{id}/retry", s.requireAdmin(s.handleRetryOutbox))
 	s.mux.HandleFunc("GET /api/advisor", s.handleAdvisor)
 	s.mux.HandleFunc("POST /api/policies/diff", s.handlePolicyDiff)
 	s.mux.HandleFunc("GET /api/audit", s.handleListAudit)
@@ -254,6 +283,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	schemas, _ := s.store.ListSchemas(ctx)
 	tupleCount, _ := s.store.CountActiveTuples(ctx)
 	audit, _ := s.store.ListAudit(ctx, 25)
+	obPend, obDel, obDL := s.store.CountOutboxByStatus(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":       Version,
 		"db_dialect":    s.store.Dialect(),
@@ -264,7 +294,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"active_schema": activeSchema,
 		"schema_count":  len(schemas),
 		"cache":         s.engine.CacheStats(),
-		"audit":         audit,
+		"outbox": map[string]int64{
+			"pending":     obPend,
+			"delivered":   obDel,
+			"dead_letter": obDL,
+		},
+		"audit": audit,
 	})
 }
 
@@ -425,6 +460,8 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		Subject   string `json:"subject"`
 		Relation  string `json:"relation"`
 		Namespace string `json:"namespace"`
+		Limit     int    `json:"limit"`
+		Cursor    string `json:"cursor"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -442,7 +479,283 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"objects": objs, "count": len(objs), "zookie": zookie})
+	total := len(objs)
+	limit := body.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	start := 0
+	if body.Cursor != "" {
+		if n, err := strconv.Atoi(body.Cursor); err == nil && n >= 0 {
+			start = n
+		}
+	}
+	if start > total {
+		start = total
+	}
+	end := start + limit
+	nextCursor := ""
+	if end < total {
+		nextCursor = strconv.Itoa(end)
+	} else {
+		end = total
+	}
+	page := objs[start:end]
+	if page == nil {
+		page = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"objects":     page,
+		"count":       len(page),
+		"total":       total,
+		"next_cursor": nextCursor,
+		"zookie":      zookie,
+	})
+}
+
+func (s *Server) handleListSubjects(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TenantID    string `json:"tenant_id"`
+		Object      string `json:"object"`
+		Relation    string `json:"relation"`
+		SubjectType string `json:"subject_type"`
+		Limit       int    `json:"limit"`
+		Cursor      string `json:"cursor"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if body.Object == "" || body.Relation == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "object and relation are required"})
+		return
+	}
+	matches, nextCursor, zookie, err := s.engine.ListSubjects(r.Context(), body.TenantID, body.Object, body.Relation, body.SubjectType, body.Limit, body.Cursor)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subjects":    matches,
+		"count":       len(matches),
+		"next_cursor": nextCursor,
+		"zookie":      zookie,
+	})
+}
+
+func (s *Server) handleWriteTx(w http.ResponseWriter, r *http.Request) {
+	var req store.WriteTxRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	rev, applied, err := s.store.WriteTx(r.Context(), req, actorFrom(r))
+	if err != nil {
+		if errors.Is(err, store.ErrPreconditionFailed) {
+			s.txConflicts.Add(1)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	s.engine.InvalidateCache()
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"committed": true,
+		"applied":   applied,
+		"revision":  rev,
+		"zookie":    store.FormatZookie(rev),
+	})
+}
+
+func (s *Server) handleRollbackSchema(w http.ResponseWriter, r *http.Request) {
+	ver, err := strconv.Atoi(strings.TrimSpace(r.PathValue("version")))
+	if err != nil || ver <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid positive schema version required"})
+		return
+	}
+	rec, rev, err := s.store.RollbackSchema(r.Context(), ver, actorFrom(r))
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	s.engine.InvalidateCache()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schema":   rec,
+		"revision": rev,
+		"zookie":   store.FormatZookie(rev),
+	})
+}
+
+func (s *Server) handleEvals(w http.ResponseWriter, r *http.Request) {
+	report, err := s.engine.RunPolicyRegressionSuite(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleListOutbox(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListOutbox(r.Context(), 100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	p, d, dl := s.store.CountOutboxByStatus(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"counts": map[string]int64{
+			"pending":     p,
+			"delivered":   d,
+			"dead_letter": dl,
+		},
+		"webhook_configured": s.webhookURL != "",
+	})
+}
+
+func (s *Server) deliverOutboxEvent(r *http.Request, id int64) (store.OutboxEvent, bool, int, error) {
+	ev, err := s.store.GetOutbox(r.Context(), id)
+	if err != nil {
+		return store.OutboxEvent{}, false, http.StatusNotFound, fmt.Errorf("outbox event %d not found", id)
+	}
+	if ev.Status == "delivered" {
+		return ev, true, http.StatusOK, nil
+	}
+
+	attempts := ev.Attempts + 1
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	if s.webhookURL == "" {
+		// Local simulated SIEM acknowledgment when no external webhook URL is configured.
+		if err := s.store.UpdateOutboxDelivery(r.Context(), id, "delivered", attempts, "", "", ts); err != nil {
+			return ev, false, http.StatusInternalServerError, err
+		}
+		ev.Status, ev.Attempts, ev.LastError, ev.NextRetryAt, ev.DeliveredAt = "delivered", attempts, "", "", ts
+		return ev, false, http.StatusOK, nil
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.webhookURL, bytes.NewBufferString(ev.PayloadJSON))
+	if err != nil {
+		return ev, false, http.StatusInternalServerError, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Idempotency-Key", ev.IdempotencyKey)
+	req.Header.Set("X-Signature-SHA256", ev.Signature)
+	req.Header.Set("X-ZPP-Event", ev.EventType)
+
+	resp, doErr := s.httpClient.Do(req)
+	if doErr == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err := s.store.UpdateOutboxDelivery(r.Context(), id, "delivered", attempts, "", "", ts); err != nil {
+				return ev, false, http.StatusInternalServerError, err
+			}
+			ev.Status, ev.Attempts, ev.LastError, ev.NextRetryAt, ev.DeliveredAt = "delivered", attempts, "", "", ts
+			return ev, false, http.StatusOK, nil
+		}
+		doErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
+
+	nextStatus := "pending"
+	nextRetry := store.BackoffAt(attempts)
+	if attempts >= 3 {
+		nextStatus = "dead_letter"
+		nextRetry = ""
+	}
+	_ = s.store.UpdateOutboxDelivery(r.Context(), id, nextStatus, attempts, doErr.Error(), nextRetry, "")
+	ev.Status, ev.Attempts, ev.LastError, ev.NextRetryAt = nextStatus, attempts, doErr.Error(), nextRetry
+	return ev, false, http.StatusBadGateway, doErr
+}
+
+func (s *Server) handleDeliverOutbox(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid outbox event id required"})
+		return
+	}
+	ev, already, code, derr := s.deliverOutboxEvent(r, id)
+	if derr != nil && code == http.StatusNotFound {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": derr.Error()})
+		return
+	}
+	if derr != nil && code == http.StatusBadGateway {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"event": ev, "error": derr.Error()})
+		return
+	}
+	if derr != nil {
+		writeJSON(w, code, map[string]any{"error": derr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"event":             ev,
+		"already_delivered": already,
+		"delivery_mode":     map[bool]string{true: "webhook", false: "simulated_siem"}[s.webhookURL != ""],
+	})
+}
+
+func (s *Server) handleRetryOutbox(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid outbox event id required"})
+		return
+	}
+	ev, err := s.store.GetOutbox(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "outbox event not found"})
+		return
+	}
+	if ev.Status == "dead_letter" {
+		_ = s.store.UpdateOutboxDelivery(r.Context(), id, "pending", 0, "", "", "")
+	}
+	updated, already, code, derr := s.deliverOutboxEvent(r, id)
+	if derr != nil {
+		writeJSON(w, code, map[string]any{"event": updated, "error": derr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"event":             updated,
+		"already_delivered": already,
+		"delivery_mode":     map[bool]string{true: "webhook", false: "simulated_siem"}[s.webhookURL != ""],
+	})
+}
+
+func (s *Server) handleDeliverPendingOutbox(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListOutbox(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	delivered := 0
+	failed := 0
+	for _, it := range items {
+		if it.Status != "pending" {
+			continue
+		}
+		if delivered+failed >= 20 {
+			break
+		}
+		_, _, _, derr := s.deliverOutboxEvent(r, it.ID)
+		if derr != nil {
+			failed++
+		} else {
+			delivered++
+		}
+	}
+	p, d, dl := s.store.CountOutboxByStatus(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"delivered": delivered,
+		"failed":    failed,
+		"counts": map[string]int64{
+			"pending":     p,
+			"delivered":   d,
+			"dead_letter": dl,
+		},
+	})
 }
 
 func (s *Server) handleAdvisor(w http.ResponseWriter, r *http.Request) {
@@ -575,10 +888,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	rev, _ := s.store.CurrentRevision(r.Context())
 	tc, _ := s.store.CountActiveTuples(r.Context())
 	cs := s.engine.CacheStats()
+	obPend, obDel, obDL := s.store.CountOutboxByStatus(r.Context())
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "# HELP zpp_revision Current monotonic Zookie revision.\n# TYPE zpp_revision gauge\nzpp_revision %d\n", rev)
 	_, _ = fmt.Fprintf(w, "# HELP zpp_tuples_active Active non-deleted relation tuples.\n# TYPE zpp_tuples_active gauge\nzpp_tuples_active %d\n", tc)
+	_, _ = fmt.Fprintf(w, "# HELP zpp_outbox_pending Pending transactional SIEM outbox events.\n# TYPE zpp_outbox_pending gauge\nzpp_outbox_pending %d\n", obPend)
+	_, _ = fmt.Fprintf(w, "# HELP zpp_outbox_delivered Delivered transactional SIEM outbox events.\n# TYPE zpp_outbox_delivered gauge\nzpp_outbox_delivered %d\n", obDel)
+	_, _ = fmt.Fprintf(w, "# HELP zpp_outbox_dead_letter Dead-lettered outbox events after 3 failed deliveries.\n# TYPE zpp_outbox_dead_letter gauge\nzpp_outbox_dead_letter %d\n", obDL)
+	_, _ = fmt.Fprintf(w, "# HELP zpp_tx_conflicts_total Optimistic concurrency/precondition conflicts (HTTP 409) in WriteTx.\n# TYPE zpp_tx_conflicts_total counter\nzpp_tx_conflicts_total %d\n", s.txConflicts.Load())
 	_, _ = fmt.Fprintf(w, "# HELP zpp_checks_total Total ReBAC checks by outcome.\n# TYPE zpp_checks_total counter\n")
 	_, _ = fmt.Fprintf(w, "zpp_checks_total{result=\"allow\"} %d\n", cs["checks_allow"])
 	_, _ = fmt.Fprintf(w, "zpp_checks_total{result=\"deny\"} %d\n", cs["checks_deny"])
