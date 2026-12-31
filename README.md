@@ -1,6 +1,6 @@
 # Zanzibar Policy Plane
 
-A multi-tenant **Google Zanzibar-inspired ReBAC authorization and ontology access-control engine** built with **Go 1.26**, **PostgreSQL 16** (with pure-Go SQLite WAL fallback), and **React 19 / TypeScript / Tailwind CSS**.
+A multi-tenant **Google Zanzibar-inspired ReBAC authorization and ontology access-control engine** built with **Go 1.27**, **PostgreSQL 16** (with pure-Go SQLite WAL fallback), and **React 19 / TypeScript / Tailwind CSS**.
 
 Models enterprise resources as typed relation tuples (`object#relation@subject`), evaluates transitive arrow inheritance and explicit `#banned`/`#embargo` exclusions with **cycle safety**, prevents stale pre-revocation allows ("New Enemy" bugs) using **monotonic MVCC Zookie tokens**, generates **recursive explain-deny proof traces**, and simulates **shadow policy rollout blast radius** before publishing schema changes.
 
