@@ -35,3 +35,15 @@
 ## ADR-009: Deterministic Least-Privilege Graph Advisor & Live Consistency Probe
 - **Decision:** Analyze tenant relation graphs deterministically (`GET /api/advisor`) for cycles, shadowed exclusions, unconditional sensitive `dataset:*` privileges, and expiring TTL grants — paired with `POST /api/v1/verify-consistency` running an isolated end-to-end New-Enemy check on a self-cleaning synthetic user.
 - **Why:** Security audits require reproducible, explainable hygiene scoring and continuous proof of zero stale post-revocation decisions rather than speculative LLM commentary.
+
+## ADR-010: Atomic Multi-Tuple `WriteTx` & Optimistic Zookie Preconditions
+- **Decision:** Implement `POST /api/v1/write-tx` validating `expected_zookie` plus `must_exist`/`must_not_exist` preconditions inside a single locked transaction (`SELECT ... FOR UPDATE` on PostgreSQL 16) before applying up to 50 `touch`/`delete` mutations at one monotonic Zookie revision, returning `409 Conflict` with zero partial writes on mismatch and exporting `zpp_tx_conflicts_total`.
+- **Why:** Operations like ownership transfers (`delete old owner` + `add new owner`) must never leave resources ownerless or dual-owned under concurrent writers (classic write skew).
+
+## ADR-011: Signed Transactional SIEM Outbox with Backoff & Dead-Letter Replay
+- **Decision:** Persist `policy_outbox` rows inside the exact same DB transaction as tuple grants, revokes, `WriteTx` commits, schema publishes, and rollbacks — keyed by a unique `idempotency_key` (`zk-<rev>:<event_type>`) and signed with `HMAC-SHA256` (`X-Signature-SHA256` when `ZPP_WEBHOOK_SECRET` is configured, else `SHA-256`). Delivery uses exponential backoff (`15s * 2^(n-1)`, capped at `300s`), dead-letters after 3 failed attempts, and supports safe idempotent replay.
+- **Why:** Enterprise IAM planes cannot lose revocation events if downstream SIEM/webhook consumers fail transiently; transactional outbox eliminates dual-write drift while preserving end-to-end audit integrity.
+
+## ADR-012: Built-In 12-Case Policy Regression Suite, `ListSubjects`, & Instant Schema Rollback
+- **Decision:** Embed a deterministic 12-assertion regression suite (`GET /api/v1/evals`, covering inheritance, exclusions, fail-closed caveats, cross-tenant isolation, and cycle guards), add reverse `ListSubjects` flagging conditional caveated grants plus cursor pagination on `ListObjects`, and expose `POST /api/schemas/{version}/rollback` to reactivate immutable historical schemas in one atomic transaction.
+- **Why:** Teams shipping policy changes need instant regression verification and zero-downtime rollback, while access reviews require answering both *"what can Alice access?"* and *"who can access this board deck (and under what caveat)?"*.

@@ -26,6 +26,7 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
+	st.SetWebhookSecret(cfg.WebhookSecret)
 	if cfg.SeedOnStartup {
 		if err := st.SeedIfEmpty(ctx); err != nil {
 			log.Fatalf("seed store: %v", err)
@@ -44,6 +45,7 @@ func main() {
 
 	srv := server.New(st, eng, webFS)
 	srv.SetAuth(cfg.AdminAPIKey, cfg.AllowedOrigins)
+	srv.SetWebhook(cfg.WebhookURL, cfg.WebhookSecret)
 	srv.SetAccessLog(true)
 
 	httpSrv := &http.Server{

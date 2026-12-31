@@ -80,8 +80,8 @@ func TestAdvisorAndVerifyConsistencyAPI(t *testing.T) {
 	h.ServeHTTP(hr, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	var hz map[string]any
 	_ = json.Unmarshal(hr.Body.Bytes(), &hz)
-	if hz["version"] != "2.0.0" {
-		t.Fatalf("expected version 2.0.0, got %v", hz["version"])
+	if hz["version"] != "3.0.0" {
+		t.Fatalf("expected version 3.0.0, got %v", hz["version"])
 	}
 
 	// Least-privilege advisor finds cycle, shadowed exclusion, uncaveated dataset, and expiring grant.

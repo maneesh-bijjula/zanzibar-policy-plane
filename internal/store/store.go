@@ -60,9 +60,10 @@ type SchemaRecord struct {
 
 // Store abstracts dual-dialect persistence across PostgreSQL 16 and SQLite WAL.
 type Store struct {
-	db      *sql.DB
-	dialect string // "postgres" | "sqlite"
-	mu      sync.Mutex
+	db            *sql.DB
+	dialect       string // "postgres" | "sqlite"
+	webhookSecret string
+	mu            sync.Mutex
 }
 
 // FormatZookie encodes a revision number as an opaque consistency token.
@@ -197,6 +198,22 @@ func (s *Store) migrate(ctx context.Context) error {
 			summary TEXT NOT NULL,
 			created_at VARCHAR(40) NOT NULL
 		)`, idCol),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS policy_outbox (
+			id %s,
+			tenant_id VARCHAR(64) NOT NULL,
+			event_type VARCHAR(64) NOT NULL,
+			idempotency_key VARCHAR(120) NOT NULL UNIQUE,
+			revision BIGINT NOT NULL,
+			payload_json TEXT NOT NULL,
+			signature_sha256 VARCHAR(96) NOT NULL,
+			status VARCHAR(24) NOT NULL DEFAULT 'pending',
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			next_retry_at VARCHAR(40) NOT NULL DEFAULT '',
+			created_at VARCHAR(40) NOT NULL,
+			delivered_at VARCHAR(40) NOT NULL DEFAULT ''
+		)`, idCol),
+		`CREATE INDEX IF NOT EXISTS idx_outbox_status ON policy_outbox (status, id)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -342,6 +359,14 @@ func (s *Store) PublishSchema(ctx context.Context, ps schema.PolicySchema, actor
 		fmt.Sprintf("Activated schema v%d (%s).", newVer, ps.Name), ts); err != nil {
 		return SchemaRecord{}, 0, err
 	}
+	if err := s.enqueueOutboxTx(ctx, tx, "global", "authz.schema_published", rev, map[string]any{
+		"schema_version": newVer,
+		"schema_name":    ps.Name,
+		"actor":          actor,
+		"zookie":         FormatZookie(rev),
+	}); err != nil {
+		return SchemaRecord{}, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return SchemaRecord{}, 0, err
 	}
@@ -416,6 +441,17 @@ func (s *Store) WriteTupleWithCaveat(ctx context.Context, tenant, object, relati
 	if _, err := tx.ExecContext(ctx, audQ, tenant, "tuple_written", actor, rev, summary, ts); err != nil {
 		return Tuple{}, 0, err
 	}
+	if err := s.enqueueOutboxTx(ctx, tx, tenant, "authz.tuple_written", rev, map[string]any{
+		"tenant_id":   tenant,
+		"object":      object,
+		"relation":    relation,
+		"subject":     subject,
+		"caveat_name": caveatName,
+		"actor":       actor,
+		"zookie":      FormatZookie(rev),
+	}); err != nil {
+		return Tuple{}, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Tuple{}, 0, err
 	}
@@ -464,6 +500,16 @@ func (s *Store) DeleteTuple(ctx context.Context, tenant, object, relation, subje
 		s.q(1), s.q(2), s.q(3), s.q(4), s.q(5), s.q(6))
 	if _, err := tx.ExecContext(ctx, audQ, tenant, "tuple_revoked", actor, rev,
 		fmt.Sprintf("REVOKE %s#%s@%s", object, relation, subject), ts); err != nil {
+		return 0, false, err
+	}
+	if err := s.enqueueOutboxTx(ctx, tx, tenant, "authz.tuple_revoked", rev, map[string]any{
+		"tenant_id": tenant,
+		"object":    object,
+		"relation":  relation,
+		"subject":   subject,
+		"actor":     actor,
+		"zookie":    FormatZookie(rev),
+	}); err != nil {
 		return 0, false, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowRightLeft,
   CheckCircle2,
+  ClipboardCheck,
   Download,
   GitBranch,
   History,
@@ -11,10 +13,14 @@ import {
   Network,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Users,
+  Webhook,
   XCircle,
 } from 'lucide-react';
 import { RelationGraph } from './components/RelationGraph';
@@ -24,14 +30,18 @@ import type {
   CheckResponse,
   ConsistencyProbeResult,
   ExpandNode,
+  OutboxResponse,
   OverviewData,
   PolicyDiffReport,
+  PolicyEvalReport,
   PolicySchema,
   ProofNode,
+  SchemaRecord,
+  SubjectMatch,
   TupleItem,
 } from './types';
 
-type Tab = 'debugger' | 'graph' | 'tuples' | 'diff' | 'advisor' | 'explorer' | 'audit';
+type Tab = 'debugger' | 'graph' | 'tuples' | 'diff' | 'advisor' | 'evals' | 'outbox' | 'explorer' | 'audit';
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -80,16 +90,33 @@ export default function App() {
   const [newObj, setNewObj] = useState('doc:board-deck');
   const [newRel, setNewRel] = useState('viewer');
   const [newSub, setNewSub] = useState('user:dave');
+  const [txObj, setTxObj] = useState('doc:board-deck');
+  const [txFromSub, setTxFromSub] = useState('user:alice');
+  const [txToSub, setTxToSub] = useState('user:bob');
+  const [txExpectedZookie, setTxExpectedZookie] = useState('');
 
-  // Shadow diff state
+  // Shadow diff & schema history state
   const [candidateJSON, setCandidateJSON] = useState('');
   const [diffReport, setDiffReport] = useState<PolicyDiffReport | null>(null);
+  const [schemas, setSchemas] = useState<SchemaRecord[]>([]);
+
+  // Policy Evals & SIEM Outbox state
+  const [evals, setEvals] = useState<PolicyEvalReport | null>(null);
+  const [outbox, setOutbox] = useState<OutboxResponse | null>(null);
 
   // Explorer state
   const [listSub, setListSub] = useState('user:bob');
   const [listRel, setListRel] = useState('viewer');
   const [listNS, setListNS] = useState('doc');
+  const [listObjLimit, setListObjLimit] = useState(50);
+  const [listObjCursor, setListObjCursor] = useState('');
+  const [listObjTotal, setListObjTotal] = useState(0);
   const [listedObjects, setListedObjects] = useState<string[] | null>(null);
+  const [subObj, setSubObj] = useState('doc:board-deck');
+  const [subRel, setSubRel] = useState('viewer');
+  const [subType, setSubType] = useState('user');
+  const [subCursor, setSubCursor] = useState('');
+  const [listedSubjects, setListedSubjects] = useState<SubjectMatch[] | null>(null);
   const [expandObj, setExpandObj] = useState('doc:board-deck');
   const [expandRel, setExpandRel] = useState('viewer');
   const [expandTree, setExpandTree] = useState<ExpandNode | null>(null);
@@ -101,16 +128,23 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [ov, tp, au, adv] = await Promise.all([
+      const [ov, tp, au, adv, sc, ev, ob] = await Promise.all([
         api<OverviewData>('/api/overview'),
         api<{ items: TupleItem[] }>(`/api/tuples${tupleFilter ? `?tenant_id=${encodeURIComponent(tupleFilter)}` : ''}`),
         api<{ items: AuditEntry[] }>('/api/audit'),
         api<AdvisorReport>(`/api/advisor?tenant_id=${encodeURIComponent(tenant)}`),
+        api<{ items: SchemaRecord[] }>('/api/schemas'),
+        api<PolicyEvalReport>('/api/v1/evals'),
+        api<OutboxResponse>('/api/outbox'),
       ]);
       setOverview(ov);
       setTuples(tp.items ?? []);
       setAudit(au.items ?? []);
       setAdvisor(adv);
+      setSchemas(sc.items ?? []);
+      setEvals(ev);
+      setOutbox(ob);
+      setTxExpectedZookie((prev) => prev || ov.zookie);
       if (!candidateJSON && ov.active_schema?.schema) {
         setCandidateJSON(JSON.stringify(ov.active_schema.schema, null, 2));
       }
@@ -256,7 +290,7 @@ export default function App() {
             {overview?.zookie ?? 'zk-1'}
           </span>
           <span className="rounded-full border border-slate-700 bg-slate-900 px-3 py-1 font-mono text-xs text-slate-300">
-            schema v{overview?.active_schema?.version ?? 1} · {overview?.db_dialect ?? 'sqlite'}
+            v{overview?.version ?? '3.0.0'} · schema v{overview?.active_schema?.version ?? 1} · {overview?.db_dialect ?? 'sqlite'}
           </span>
           <button
             type="button"
@@ -295,13 +329,15 @@ export default function App() {
       <nav role="tablist" className="mb-5 flex gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-900/60 p-1">
         {(
           [
-            ['debugger', 'Access Debugger', ShieldCheck],
-            ['graph', 'Relation Graph', Network],
-            ['tuples', `Tuples & Zookies (${tuples.length})`, Lock],
-            ['diff', 'Shadow Policy Diff', GitBranch],
-            ['advisor', `Security Advisor (${advisor?.findings.length ?? 0})`, AlertTriangle],
-            ['explorer', 'List & Expand', Search],
-            ['audit', `Audit & Metrics (${audit.length})`, History],
+            ['debugger', 'Debugger', ShieldCheck],
+            ['graph', 'Graph', Network],
+            ['tuples', `Tuples (${tuples.length})`, Lock],
+            ['diff', 'Policy Diff', GitBranch],
+            ['advisor', `Advisor (${advisor?.findings.length ?? 0})`, AlertTriangle],
+            ['evals', `Evals (${evals ? `${evals.passed_cases}/${evals.total_cases}` : '12'})`, ClipboardCheck],
+            ['outbox', `SIEM Outbox (${outbox?.counts.pending ?? 0})`, Webhook],
+            ['explorer', 'Explore', Search],
+            ['audit', `Audit (${audit.length})`, History],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
@@ -310,7 +346,7 @@ export default function App() {
             type="button"
             aria-selected={tab === id}
             onClick={() => setTab(id)}
-            className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-[11.5px] font-medium transition ${
               tab === id ? 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/30' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
             }`}
           >
@@ -458,6 +494,49 @@ export default function App() {
                 className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
               >
                 <Plus className="h-3.5 w-3.5" /> Grant Tuple
+              </button>
+            </div>
+          </div>
+
+          <div className="grid gap-3 rounded-2xl border border-cyan-500/20 bg-slate-900/60 p-4 md:grid-cols-12">
+            <div className="md:col-span-12 flex items-center gap-2 text-xs font-semibold text-cyan-200">
+              <ArrowRightLeft className="h-3.5 w-3.5" /> Atomic Ownership Transfer (<span className="font-mono">POST /api/v1/write-tx</span> · <span className="font-mono">expected_zookie</span> + <span className="font-mono">must_exist</span>)
+            </div>
+            <div className="md:col-span-3"><Field label="Object" value={txObj} onChange={setTxObj} /></div>
+            <div className="md:col-span-2"><Field label="Current Owner" value={txFromSub} onChange={setTxFromSub} /></div>
+            <div className="md:col-span-2"><Field label="New Owner" value={txToSub} onChange={setTxToSub} /></div>
+            <div className="md:col-span-2"><Field label="Expected Zookie" value={txExpectedZookie} onChange={setTxExpectedZookie} /></div>
+            <div className="flex items-end md:col-span-3">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await api<{ zookie: string; applied: number }>('/api/v1/write-tx', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        tenant_id: tenant,
+                        expected_zookie: txExpectedZookie.trim() || undefined,
+                        preconditions: [{ operation: 'must_exist', object: txObj, relation: 'owner', subject: txFromSub }],
+                        mutations: [
+                          { operation: 'delete', object: txObj, relation: 'owner', subject: txFromSub },
+                          { operation: 'touch', object: txObj, relation: 'owner', subject: txToSub },
+                        ],
+                      }),
+                    });
+                    setTxExpectedZookie(res.zookie);
+                    flash('ok', `Atomic WriteTx committed (${res.applied} ops) at ${res.zookie}.`);
+                    await refresh();
+                  } catch (err) {
+                    flash('err', `WriteTx rejected: ${err instanceof Error ? err.message : 'conflict'}`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5" /> Transfer Atomically
               </button>
             </div>
           </div>
@@ -622,39 +701,111 @@ export default function App() {
                 </div>
               </>
             )}
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2">
+              <div className="text-xs font-semibold text-white">Immutable Schema Version History</div>
+              <div className="divide-y divide-slate-800/80 text-[11px]">
+                {schemas.map((sc) => (
+                  <div key={sc.version} className="flex items-center justify-between gap-2 py-2">
+                    <div>
+                      <span className="font-mono text-cyan-300">v{sc.version}</span>{' '}
+                      <span className="text-slate-200">{sc.name}</span>
+                      {sc.active && (
+                        <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-300">
+                          ACTIVE
+                        </span>
+                      )}
+                      <div className="font-mono text-[9.5px] text-slate-500">by {sc.created_by} · {sc.created_at.slice(0, 19)}Z</div>
+                    </div>
+                    {!sc.active && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const res = await api<{ zookie: string; schema: { version: number } }>(`/api/schemas/${sc.version}/rollback`, {
+                              method: 'POST',
+                            });
+                            flash('ok', `Rolled back active schema to v${res.schema.version} at ${res.zookie}.`);
+                            setDiffReport(null);
+                            await refresh();
+                          } catch (err) {
+                            flash('err', err instanceof Error ? err.message : 'Rollback failed');
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/25"
+                      >
+                        <RotateCcw className="h-3 w-3" /> Rollback
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       )}
 
       {/* 4. List & Expand */}
       {tab === 'explorer' && (
-        <div className="grid gap-5 lg:grid-cols-2">
+        <div className="grid gap-5 lg:grid-cols-3">
           <div className="space-y-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
             <h2 className="text-sm font-semibold text-white">Reverse Lookup (<span className="font-mono">ListObjects</span>)</h2>
-            <div className="grid grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-2 gap-3 text-xs">
               <Field label="Subject" value={listSub} onChange={setListSub} />
               <Field label="Relation" value={listRel} onChange={setListRel} />
               <Field label="Namespace" value={listNS} onChange={setListNS} />
+              <Field label="Page Limit" value={String(listObjLimit)} onChange={(v) => setListObjLimit(Math.max(1, Number(v) || 50))} />
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const res = await api<{ objects: string[] }>('/api/v1/list-objects', {
-                    method: 'POST',
-                    body: JSON.stringify({ tenant_id: tenant, subject: listSub, relation: listRel, namespace: listNS }),
-                  });
-                  setListedObjects(res.objects ?? []);
-                } catch (err) {
-                  flash('err', err instanceof Error ? err.message : 'ListObjects failed');
-                }
-              }}
-              className="cursor-pointer rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
-            >
-              List Accessible Objects
-            </button>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api<{ objects: string[]; total: number; next_cursor: string }>('/api/v1/list-objects', {
+                      method: 'POST',
+                      body: JSON.stringify({ tenant_id: tenant, subject: listSub, relation: listRel, namespace: listNS, limit: listObjLimit }),
+                    });
+                    setListedObjects(res.objects ?? []);
+                    setListObjTotal(res.total ?? res.objects.length);
+                    setListObjCursor(res.next_cursor ?? '');
+                  } catch (err) {
+                    flash('err', err instanceof Error ? err.message : 'ListObjects failed');
+                  }
+                }}
+                className="flex-1 cursor-pointer rounded-lg bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              >
+                List Objects
+              </button>
+              {listObjCursor && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await api<{ objects: string[]; next_cursor: string }>('/api/v1/list-objects', {
+                        method: 'POST',
+                        body: JSON.stringify({ tenant_id: tenant, subject: listSub, relation: listRel, namespace: listNS, limit: listObjLimit, cursor: listObjCursor }),
+                      });
+                      setListedObjects((prev) => [...(prev ?? []), ...(res.objects ?? [])]);
+                      setListObjCursor(res.next_cursor ?? '');
+                    } catch (err) {
+                      flash('err', err instanceof Error ? err.message : 'Next page failed');
+                    }
+                  }}
+                  className="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  Next Page
+                </button>
+              )}
+            </div>
             {listedObjects && (
               <div className="rounded-xl border border-slate-800 bg-[#060a12] p-3 font-mono text-xs">
+                <div className="mb-1.5 text-[10px] text-slate-500">
+                  showing {listedObjects.length} of {listObjTotal} {listObjCursor ? `(next_cursor=${listObjCursor})` : ''}
+                </div>
                 {listedObjects.length === 0 ? (
                   <span className="text-slate-400">No accessible objects.</span>
                 ) : (
@@ -662,6 +813,60 @@ export default function App() {
                     {listedObjects.map((o) => <li key={o} className="text-emerald-300">✓ {o}</li>)}
                   </ul>
                 )}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
+              <Users className="h-4 w-4 text-amber-300" /> Who Has Access (<span className="font-mono">ListSubjects</span>)
+            </h2>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <Field label="Object" value={subObj} onChange={setSubObj} />
+              <Field label="Relation" value={subRel} onChange={setSubRel} />
+              <Field label="Subject Type" value={subType} onChange={setSubType} />
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await api<{ subjects: SubjectMatch[]; next_cursor: string }>('/api/v1/list-subjects', {
+                        method: 'POST',
+                        body: JSON.stringify({ tenant_id: tenant, object: subObj, relation: subRel, subject_type: subType, limit: 20 }),
+                      });
+                      setListedSubjects(res.subjects ?? []);
+                      setSubCursor(res.next_cursor ?? '');
+                    } catch (err) {
+                      flash('err', err instanceof Error ? err.message : 'ListSubjects failed');
+                    }
+                  }}
+                  className="w-full cursor-pointer rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                >
+                  List Subjects
+                </button>
+              </div>
+            </div>
+            {listedSubjects && (
+              <div className="rounded-xl border border-slate-800 bg-[#060a12] p-3 font-mono text-xs">
+                {listedSubjects.length === 0 ? (
+                  <span className="text-slate-400">No subjects matched.</span>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {listedSubjects.map((m) => (
+                      <li key={m.subject} className="flex flex-wrap items-center justify-between gap-2">
+                        <span className={m.conditional ? 'text-amber-200' : 'text-emerald-300'}>
+                          {m.conditional ? '?' : '✓'} {m.subject}
+                        </span>
+                        {m.conditional && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-300">
+                            conditional: {m.caveat_name || 'caveat'}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {subCursor && <div className="mt-2 text-[10px] text-slate-500">next_cursor={subCursor}</div>}
               </div>
             )}
           </div>
@@ -685,7 +890,7 @@ export default function App() {
                   flash('err', err instanceof Error ? err.message : 'Expand failed');
                 }
               }}
-              className="cursor-pointer rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              className="w-full cursor-pointer rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
             >
               Expand Userset Tree
             </button>
@@ -817,6 +1022,186 @@ export default function App() {
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[10.5px] text-cyan-300">{f.target}</td>
                     <td className="max-w-xs px-4 py-2.5 text-[11px] text-slate-300">{f.recommendation}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 4b. Policy Regression Suite (12 Assertions) */}
+      {tab === 'evals' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Policy Regression Suite (12 Adversarial Assertions)</h2>
+              <p className="text-xs text-slate-400">
+                Verifies inheritance, exclusions, fail-closed ABAC caveats, cross-tenant isolation, and cycle guards against live schema v{evals?.schema_version ?? 1}.
+              </p>
+            </div>
+            <div className="flex items-center gap-4">
+              <div className="text-right font-mono">
+                <div className={`text-2xl font-bold ${(evals?.failed_cases ?? 0) === 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {evals ? `${evals.passed_cases}/${evals.total_cases}` : '—'}
+                </div>
+                <div className="text-[10px] text-slate-400">{evals ? `${evals.pass_rate_pct.toFixed(0)}% pass · ${evals.zookie}` : 'loading'}</div>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const rep = await api<PolicyEvalReport>('/api/v1/evals');
+                    setEvals(rep);
+                    flash(rep.failed_cases === 0 ? 'ok' : 'err', `Regression suite: ${rep.passed_cases}/${rep.total_cases} passed.`);
+                  } catch (err) {
+                    flash('err', err instanceof Error ? err.message : 'Eval failed');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Re-Run Suite
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-[11px] text-slate-400">
+                <tr>
+                  <th className="px-3.5 py-2.5">ID</th>
+                  <th className="px-3.5 py-2.5">Assertion</th>
+                  <th className="px-3.5 py-2.5">Edge &amp; Context</th>
+                  <th className="px-3.5 py-2.5">Expected</th>
+                  <th className="px-3.5 py-2.5">Actual</th>
+                  <th className="px-3.5 py-2.5">Status</th>
+                  <th className="px-3.5 py-2.5">Proof Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 text-[11px]">
+                {(evals?.cases ?? []).map((c) => (
+                  <tr key={c.id}>
+                    <td className="px-3.5 py-2 font-mono text-cyan-300">{c.id}</td>
+                    <td className="px-3.5 py-2 font-medium text-white">{c.name}</td>
+                    <td className="px-3.5 py-2 font-mono text-[10px] text-slate-300">
+                      [{c.tenant_id}] {c.object}#{c.relation}@{c.subject}
+                      {c.context && (
+                        <div className="mt-0.5 text-[9.5px] text-amber-300">{JSON.stringify(c.context)}</div>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-2 font-mono">{c.expected ? 'ALLOW' : 'DENY'}</td>
+                    <td className="px-3.5 py-2 font-mono">{c.actual ? 'ALLOW' : 'DENY'}</td>
+                    <td className="px-3.5 py-2">
+                      <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                        c.passed ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
+                      }`}>{c.passed ? 'PASS' : 'FAIL'}</span>
+                      {c.cycle_detected && (
+                        <span className="ml-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300">cycle</span>
+                      )}
+                    </td>
+                    <td className="max-w-xs px-3.5 py-2 text-[10.5px] text-slate-400">{c.reason || 'matched rewrite path'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 4c. Transactional SIEM Outbox */}
+      {tab === 'outbox' && (
+        <div className="space-y-4">
+          <div className="grid gap-3 md:grid-cols-5">
+            <Kpi label="Pending" value={String(outbox?.counts.pending ?? 0)} sub="awaiting SIEM ack" accent="text-amber-300" />
+            <Kpi label="Delivered" value={String(outbox?.counts.delivered ?? 0)} sub="idempotent ack" accent="text-emerald-300" />
+            <Kpi label="Dead Letter" value={String(outbox?.counts.dead_letter ?? 0)} sub=">=3 failed attempts" accent="text-rose-300" />
+            <Kpi label="Delivery Mode" value={outbox?.webhook_configured ? 'HTTPS Webhook' : 'Simulated SIEM'} sub="X-Signature-SHA256" accent="text-cyan-300" />
+            <div className="flex items-center rounded-xl border border-slate-800/80 bg-slate-900/60 p-3.5">
+              <button
+                type="button"
+                disabled={busy || (outbox?.counts.pending ?? 0) === 0}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await api<{ delivered: number; failed: number }>('/api/outbox/deliver-pending', { method: 'POST' });
+                    flash('ok', `Dispatched pending outbox: ${res.delivered} delivered, ${res.failed} failed.`);
+                    await refresh();
+                  } catch (err) {
+                    flash('err', err instanceof Error ? err.message : 'Batch delivery failed');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" /> Deliver Pending
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-[11px] text-slate-400">
+                <tr>
+                  <th className="px-3.5 py-2.5">ID / Zookie</th>
+                  <th className="px-3.5 py-2.5">Event</th>
+                  <th className="px-3.5 py-2.5">Idempotency Key</th>
+                  <th className="px-3.5 py-2.5">HMAC / SHA-256 Digest</th>
+                  <th className="px-3.5 py-2.5">Status</th>
+                  <th className="px-3.5 py-2.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 font-mono text-[10.5px]">
+                {(outbox?.items ?? []).map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="px-3.5 py-2 text-cyan-300">#{ev.id} · zk-{ev.revision}</td>
+                    <td className="px-3.5 py-2 text-white">{ev.event_type}</td>
+                    <td className="px-3.5 py-2 text-slate-300">{ev.idempotency_key}</td>
+                    <td className="px-3.5 py-2 text-slate-400" title={ev.signature_sha256}>
+                      {ev.signature_sha256.slice(0, 26)}…
+                    </td>
+                    <td className="px-3.5 py-2">
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] ${
+                        ev.status === 'delivered'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : ev.status === 'dead_letter'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                      }`}>
+                        {ev.status} ({ev.attempts}/3)
+                      </span>
+                      {ev.last_error && <div className="mt-0.5 font-sans text-[10px] text-rose-300">{ev.last_error}</div>}
+                    </td>
+                    <td className="px-3.5 py-2 text-right font-sans">
+                      {ev.status === 'delivered' ? (
+                        <span className="text-[10.5px] text-emerald-400">Ack&apos;d</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              const ep = ev.status === 'dead_letter' ? 'retry' : 'deliver';
+                              await api(`/api/outbox/${ev.id}/${ep}`, { method: 'POST' });
+                              flash('ok', `Outbox #${ev.id} (${ev.event_type}) delivered.`);
+                              await refresh();
+                            } catch (err) {
+                              flash('err', err instanceof Error ? err.message : 'Delivery failed');
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="cursor-pointer rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[10.5px] text-cyan-200 hover:bg-slate-700"
+                        >
+                          {ev.status === 'dead_letter' ? 'Retry' : 'Deliver'}
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

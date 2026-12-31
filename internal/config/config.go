@@ -16,6 +16,8 @@ type Config struct {
 	CacheSize      int
 	CacheTTLSec    int
 	MaxEvalDepth   int
+	WebhookURL     string
+	WebhookSecret  string
 }
 
 func Load() Config {
@@ -29,6 +31,8 @@ func Load() Config {
 		CacheSize:      envInt("ZPP_CACHE_SIZE", 4096),
 		CacheTTLSec:    envInt("ZPP_CACHE_TTL_SEC", 60),
 		MaxEvalDepth:   envInt("ZPP_MAX_EVAL_DEPTH", 16),
+		WebhookURL:     strings.TrimSpace(os.Getenv("ZPP_WEBHOOK_URL")),
+		WebhookSecret:  strings.TrimSpace(os.Getenv("ZPP_WEBHOOK_SECRET")),
 	}
 }
 

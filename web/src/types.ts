@@ -65,6 +65,11 @@ export interface OverviewData {
     checks_deny: number;
     cycles_caught: number;
   };
+  outbox?: {
+    pending: number;
+    delivered: number;
+    dead_letter: number;
+  };
   audit: AuditEntry[];
 }
 
@@ -147,4 +152,61 @@ export interface ConsistencyProbeResult {
   post_revoke_allow: boolean;
   historical_allow: boolean;
   post_latency_us: number;
+}
+
+export interface SubjectMatch {
+  subject: string;
+  conditional: boolean;
+  caveat_name?: string;
+}
+
+export interface PolicyAssertion {
+  id: string;
+  name: string;
+  tenant_id: string;
+  object: string;
+  relation: string;
+  subject: string;
+  context?: Record<string, unknown>;
+  expected: boolean;
+  actual: boolean;
+  passed: boolean;
+  cycle_detected?: boolean;
+  reason?: string;
+}
+
+export interface PolicyEvalReport {
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  pass_rate_pct: number;
+  zookie: string;
+  schema_version: number;
+  cases: PolicyAssertion[];
+}
+
+export interface OutboxEvent {
+  id: number;
+  tenant_id: string;
+  event_type: string;
+  idempotency_key: string;
+  revision: number;
+  payload: Record<string, unknown>;
+  signature_sha256: string;
+  status: 'pending' | 'delivered' | 'dead_letter' | string;
+  attempts: number;
+  last_error?: string;
+  next_retry_at?: string;
+  created_at: string;
+  delivered_at?: string;
+}
+
+export interface OutboxResponse {
+  items: OutboxEvent[];
+  counts: {
+    pending: number;
+    delivered: number;
+    dead_letter: number;
+  };
+  webhook_configured: boolean;
 }
