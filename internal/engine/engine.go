@@ -457,14 +457,24 @@ func (ev *evaluator) evalRule(object, relation, subject string, rule schema.Rewr
 
 	case "union":
 		var children []ProofNode
+		caveatReason := ""
 		for _, ch := range rule.Children {
-			ok, node, _ := ev.evalRule(object, relation, subject, ch, visited, depth+1)
+			ok, node, rsn := ev.evalRule(object, relation, subject, ch, visited, depth+1)
 			children = append(children, node)
 			if ok {
 				return true, ProofNode{Rule: "union", Target: target, Matched: true, Children: children}, ""
 			}
+			if caveatReason == "" && strings.Contains(rsn, "caveat ") {
+				caveatReason = rsn
+			}
 		}
-		return false, ProofNode{Rule: "union", Target: target, Matched: false, Note: "all union branches denied", Children: children}, fmt.Sprintf("no grant path found for %s#%s", object, relation)
+		finalReason := fmt.Sprintf("no grant path found for %s#%s", object, relation)
+		note := "all union branches denied"
+		if caveatReason != "" {
+			finalReason = caveatReason
+			note = caveatReason
+		}
+		return false, ProofNode{Rule: "union", Target: target, Matched: false, Note: note, Children: children}, finalReason
 
 	case "exclusion":
 		baseOK, baseNode, baseReason := ev.evalRule(object, relation, subject, *rule.Base, visited, depth+1)

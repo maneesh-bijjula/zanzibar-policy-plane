@@ -19,21 +19,21 @@ func TestCaveatFailClosedAndContextCacheIsolation(t *testing.T) {
 	_, eng := openTestEnv(t, "sqlite://"+dbPath)
 	ctx := context.Background()
 
-	// 1. Missing context fails closed.
+	// 1. Missing context fails closed and surfaces exact caveat reason.
 	rMissing, err := eng.Check(ctx, engine.CheckRequest{
 		TenantID: "acme", Object: "doc:board-deck", Relation: "viewer", Subject: "user:dave", Explain: true,
 	})
-	if err != nil || rMissing.Allowed {
-		t.Fatalf("expected missing caveat context to DENY, got %+v err=%v", rMissing, err)
+	if err != nil || rMissing.Allowed || rMissing.DenialReason == "" || rMissing.DenialReason == "no grant path found for doc:board-deck#viewer" {
+		t.Fatalf("expected missing caveat context to DENY with caveat reason, got %+v err=%v", rMissing, err)
 	}
 
-	// 2. Partial context (MFA false or external IP) fails closed.
+	// 2. Partial context (MFA false or external IP) fails closed with CIDR detail.
 	rBadIP, err := eng.Check(ctx, engine.CheckRequest{
 		TenantID: "acme", Object: "doc:board-deck", Relation: "viewer", Subject: "user:dave",
 		Context: map[string]any{"mfa_verified": true, "client_ip": "203.0.113.5", "clearance": 5},
 	})
-	if err != nil || rBadIP.Allowed {
-		t.Fatalf("expected external IP to fail CIDR caveat, got %+v err=%v", rBadIP, err)
+	if err != nil || rBadIP.Allowed || rBadIP.DenialReason == "" || rBadIP.DenialReason == "no grant path found for doc:board-deck#viewer" {
+		t.Fatalf("expected external IP to fail CIDR caveat with reason, got %+v err=%v", rBadIP, err)
 	}
 
 	// 3. Valid context ALLOWS (and must NOT collide with cached DENY from different context!).
