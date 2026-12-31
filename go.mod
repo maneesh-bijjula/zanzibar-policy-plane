@@ -1,6 +1,6 @@
 module github.com/maneesh-bijjula/zanzibar-policy-plane
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/jackc/pgx/v5 v5.14.1

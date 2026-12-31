@@ -22,7 +22,7 @@ import (
 )
 
 // Version is reported on /healthz and OpenAPI metadata.
-const Version = "1.0.0"
+const Version = "2.0.0"
 
 var httpBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5}
 
@@ -200,6 +200,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/batch-check", s.handleBatchCheck)
 	s.mux.HandleFunc("POST /api/v1/expand", s.handleExpand)
 	s.mux.HandleFunc("POST /api/v1/list-objects", s.handleListObjects)
+	s.mux.HandleFunc("POST /api/v1/verify-consistency", s.requireAdmin(s.handleVerifyConsistency))
+	s.mux.HandleFunc("GET /api/advisor", s.handleAdvisor)
 	s.mux.HandleFunc("POST /api/policies/diff", s.handlePolicyDiff)
 	s.mux.HandleFunc("GET /api/audit", s.handleListAudit)
 	s.mux.HandleFunc("GET /api/export/audit.csv", s.handleExportAuditCSV)
@@ -283,11 +285,13 @@ func (s *Server) handleListTuples(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWriteTuple(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		TenantID  string `json:"tenant_id"`
-		Object    string `json:"object"`
-		Relation  string `json:"relation"`
-		Subject   string `json:"subject"`
-		ExpiresAt string `json:"expires_at"`
+		TenantID   string `json:"tenant_id"`
+		Object     string `json:"object"`
+		Relation   string `json:"relation"`
+		Subject    string `json:"subject"`
+		CaveatName string `json:"caveat_name"`
+		CaveatJSON string `json:"caveat_json"`
+		ExpiresAt  string `json:"expires_at"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -296,7 +300,7 @@ func (s *Server) handleWriteTuple(w http.ResponseWriter, r *http.Request) {
 	if body.TenantID == "" {
 		body.TenantID = "acme"
 	}
-	t, rev, err := s.store.WriteTuple(r.Context(), body.TenantID, body.Object, body.Relation, body.Subject, body.ExpiresAt, actorFrom(r))
+	t, rev, err := s.store.WriteTupleWithCaveat(r.Context(), body.TenantID, body.Object, body.Relation, body.Subject, body.ExpiresAt, body.CaveatName, body.CaveatJSON, actorFrom(r))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -439,6 +443,72 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"objects": objs, "count": len(objs), "zookie": zookie})
+}
+
+func (s *Server) handleAdvisor(w http.ResponseWriter, r *http.Request) {
+	tenant := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	if tenant == "" {
+		tenant = "acme"
+	}
+	report, err := s.engine.AnalyzeLeastPrivilege(r.Context(), tenant)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleVerifyConsistency(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	seq := s.reqSeq.Add(1)
+	probeSub := fmt.Sprintf("user:probe-%d-%d", time.Now().Unix()%100000, seq)
+	const (
+		tenant = "acme"
+		obj    = "doc:board-deck"
+		rel    = "viewer"
+	)
+
+	_, grantRev, err := s.store.WriteTuple(ctx, tenant, obj, rel, probeSub, "", "consistency-probe")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.engine.InvalidateCache()
+	grantZookie := store.FormatZookie(grantRev)
+	pre, err := s.engine.Check(ctx, engine.CheckRequest{TenantID: tenant, Object: obj, Relation: rel, Subject: probeSub, ConsistencyZookie: grantZookie})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	cached, _ := s.engine.Check(ctx, engine.CheckRequest{TenantID: tenant, Object: obj, Relation: rel, Subject: probeSub})
+
+	revRev, _, err := s.store.DeleteTuple(ctx, tenant, obj, rel, probeSub, "consistency-probe")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.engine.InvalidateCache()
+	revZookie := store.FormatZookie(revRev)
+
+	post, _ := s.engine.Check(ctx, engine.CheckRequest{TenantID: tenant, Object: obj, Relation: rel, Subject: probeSub, ConsistencyZookie: revZookie})
+	hist, _ := s.engine.Check(ctx, engine.CheckRequest{TenantID: tenant, Object: obj, Relation: rel, Subject: probeSub, AtZookie: grantZookie})
+
+	staleAllows := 0
+	if post.Allowed {
+		staleAllows = 1
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"passed":            pre.Allowed && cached.Allowed && !post.Allowed && hist.Allowed,
+		"probe_subject":     probeSub,
+		"stale_allows":      staleAllows,
+		"grant_zookie":      grantZookie,
+		"revoke_zookie":     revZookie,
+		"pre_revoke_allow":  pre.Allowed,
+		"cache_warm_hit":    cached.CacheHit,
+		"post_revoke_allow": post.Allowed,
+		"historical_allow":  hist.Allowed,
+		"post_latency_us":   post.LatencyMicros,
+	})
 }
 
 func (s *Server) handlePolicyDiff(w http.ResponseWriter, r *http.Request) {

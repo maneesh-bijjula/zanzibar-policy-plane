@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maneesh-bijjula/zanzibar-policy-plane/internal/caveat"
 	"github.com/maneesh-bijjula/zanzibar-policy-plane/internal/schema"
 	"github.com/maneesh-bijjula/zanzibar-policy-plane/internal/store"
 )
@@ -24,13 +25,14 @@ type ProofNode struct {
 
 // CheckRequest configures a single ReBAC permission check.
 type CheckRequest struct {
-	TenantID          string `json:"tenant_id"`
-	Object            string `json:"object"`
-	Relation          string `json:"relation"`
-	Subject           string `json:"subject"`
-	ConsistencyZookie string `json:"consistency_zookie,omitempty"`
-	AtZookie          string `json:"at_zookie,omitempty"`
-	Explain           bool   `json:"explain,omitempty"`
+	TenantID          string         `json:"tenant_id"`
+	Object            string         `json:"object"`
+	Relation          string         `json:"relation"`
+	Subject           string         `json:"subject"`
+	Context           map[string]any `json:"context,omitempty"`
+	ConsistencyZookie string         `json:"consistency_zookie,omitempty"`
+	AtZookie          string         `json:"at_zookie,omitempty"`
+	Explain           bool           `json:"explain,omitempty"`
 }
 
 // CheckResponse reports the allow/deny decision, proof trace, and consistency token.
@@ -88,6 +90,7 @@ type cacheKey struct {
 	object   string
 	relation string
 	subject  string
+	ctxHash  string
 }
 
 type cacheEntry struct {
@@ -172,20 +175,29 @@ func (e *Engine) putCached(k cacheKey, allowed bool) {
 }
 
 type tupleIndex struct {
-	byObjRel map[string][]string
+	byObjRel map[string][]store.Tuple
 }
 
 func buildIndex(tuples []store.Tuple) *tupleIndex {
-	idx := &tupleIndex{byObjRel: make(map[string][]string, len(tuples))}
+	idx := &tupleIndex{byObjRel: make(map[string][]store.Tuple, len(tuples))}
 	for _, t := range tuples {
 		key := t.Object + "#" + t.Relation
-		idx.byObjRel[key] = append(idx.byObjRel[key], t.Subject)
+		idx.byObjRel[key] = append(idx.byObjRel[key], t)
 	}
 	return idx
 }
 
-func (idx *tupleIndex) subjects(object, relation string) []string {
+func (idx *tupleIndex) edges(object, relation string) []store.Tuple {
 	return idx.byObjRel[object+"#"+relation]
+}
+
+func (idx *tupleIndex) subjects(object, relation string) []string {
+	es := idx.byObjRel[object+"#"+relation]
+	out := make([]string, 0, len(es))
+	for _, e := range es {
+		out = append(out, e.Subject)
+	}
+	return out
 }
 
 func splitNamespace(obj string) string {
@@ -243,7 +255,11 @@ func (e *Engine) Check(ctx context.Context, req CheckRequest) (CheckResponse, er
 	}
 
 	// Fast decision-cache lookup when proof trace is not requested.
-	ck := cacheKey{tenant: tenant, rev: evalRev, schemaV: schemaRec.Version, object: object, relation: relation, subject: subject}
+	ck := cacheKey{
+		tenant: tenant, rev: evalRev, schemaV: schemaRec.Version,
+		object: object, relation: relation, subject: subject,
+		ctxHash: caveat.ContextHash(req.Context),
+	}
 	if !req.Explain {
 		if allowed, ok := e.getCached(ck); ok {
 			e.cacheHits.Add(1)
@@ -273,7 +289,7 @@ func (e *Engine) Check(ctx context.Context, req CheckRequest) (CheckResponse, er
 		return CheckResponse{}, err
 	}
 	idx := buildIndex(tuples)
-	ev := &evaluator{idx: idx, schema: schemaRec.Schema, maxDepth: e.maxDepth}
+	ev := &evaluator{idx: idx, schema: schemaRec.Schema, maxDepth: e.maxDepth, reqCtx: req.Context}
 	visited := make(map[string]bool)
 	allowed, proof, reason := ev.checkObjectRel(object, relation, subject, visited, 0)
 
@@ -311,6 +327,7 @@ type evaluator struct {
 	idx           *tupleIndex
 	schema        schema.PolicySchema
 	maxDepth      int
+	reqCtx        map[string]any
 	cycleDetected bool
 }
 
@@ -338,10 +355,32 @@ func (ev *evaluator) evalRule(object, relation, subject string, rule schema.Rewr
 	target := fmt.Sprintf("%s#%s", object, relation)
 	switch rule.Kind {
 	case "direct":
-		subs := ev.idx.subjects(object, relation)
+		edges := ev.idx.edges(object, relation)
 		var children []ProofNode
-		for _, s := range subs {
+		caveatFailure := ""
+		for _, ed := range edges {
+			s := ed.Subject
 			if s == subject {
+				if ed.CaveatJSON != "" {
+					spec, err := caveat.Parse(ed.CaveatJSON)
+					if err != nil {
+						children = append(children, ProofNode{Rule: "caveat:" + ed.CaveatName, Target: target, Matched: false, Note: err.Error()})
+						caveatFailure = err.Error()
+						continue
+					}
+					ok, note := spec.Evaluate(ed.CaveatName, ev.reqCtx)
+					if !ok {
+						children = append(children, ProofNode{Rule: "caveat:" + ed.CaveatName, Target: target, Matched: false, Note: note})
+						caveatFailure = note
+						continue
+					}
+					return true, ProofNode{
+						Rule:    "caveat:" + ed.CaveatName,
+						Target:  target,
+						Matched: true,
+						Note:    fmt.Sprintf("matched %s#%s@%s (%s)", object, relation, s, note),
+					}, ""
+				}
 				return true, ProofNode{
 					Rule:    "direct",
 					Target:  target,
@@ -354,6 +393,17 @@ func (ev *evaluator) evalRule(object, relation, subject string, rule schema.Rewr
 				ok, subProof, _ := ev.checkObjectRel(uObj, uRel, subject, visited, depth+1)
 				children = append(children, subProof)
 				if ok {
+					if ed.CaveatJSON != "" {
+						spec, err := caveat.Parse(ed.CaveatJSON)
+						if err == nil {
+							cok, cnote := spec.Evaluate(ed.CaveatName, ev.reqCtx)
+							if !cok {
+								caveatFailure = cnote
+								children = append(children, ProofNode{Rule: "caveat:" + ed.CaveatName, Target: target, Matched: false, Note: cnote})
+								continue
+							}
+						}
+					}
 					return true, ProofNode{
 						Rule:     "userset_ref",
 						Target:   target,
@@ -364,7 +414,10 @@ func (ev *evaluator) evalRule(object, relation, subject string, rule schema.Rewr
 				}
 			}
 		}
-		note := fmt.Sprintf("no direct tuple or userset match among %d edge(s)", len(subs))
+		note := fmt.Sprintf("no direct tuple or userset match among %d edge(s)", len(edges))
+		if caveatFailure != "" {
+			note = caveatFailure
+		}
 		return false, ProofNode{Rule: "direct", Target: target, Matched: false, Note: note, Children: children}, note
 
 	case "computed":
